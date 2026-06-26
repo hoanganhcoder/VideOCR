@@ -294,7 +294,11 @@ def package_target(build_target: str, args: argparse.Namespace, releases_dir: Pa
 
     print(f"Creating temporary work directories in '{work_dir}'...")
     temp_cli_dist = work_dir / "cli_dist"
-    shutil.copytree(base_cli_dist, temp_cli_dist)
+    if base_cli_dist.is_dir():
+        shutil.copytree(base_cli_dist, temp_cli_dist)
+    else:
+        temp_cli_dist.mkdir()
+        shutil.copy2(base_cli_dist, temp_cli_dist / base_cli_dist.name)
 
     temp_gui_dist = None
     if not is_cli_only and base_gui_dist:
@@ -488,16 +492,25 @@ def main() -> None:
     # Compile CLI
     cli_folder = Path("CLI")
     cli_script = "videocr_cli.py"
+    cli_onefile_path = cli_folder / "videocr-cli.bin"
     cli_dist_folder = cli_folder / "videocr_cli.dist"
     if cli_dist_folder.exists():
         shutil.rmtree(cli_dist_folder)
+    if cli_onefile_path.exists():
+        cli_onefile_path.unlink()
     run_command([sys.executable, "-m", "nuitka", cli_script], cwd=str(cli_folder))
-    if not cli_dist_folder.is_dir():
-        print(f"ERROR: Nuitka failed to create the CLI dist folder: {cli_dist_folder}")
-        sys.exit(1)
-    cli_exe = cli_dist_folder / "videocr-cli.exe"
-    if cli_exe.exists():
-        sign_file(args.signtool, args.sign_cert_name, cli_exe)
+    if sys.platform == "linux":
+        if not cli_onefile_path.is_file():
+            print(f"ERROR: Nuitka failed to create the CLI onefile binary: {cli_onefile_path}")
+            sys.exit(1)
+        cli_artifact: Path = cli_onefile_path
+    else:
+        if not cli_dist_folder.is_dir():
+            print(f"ERROR: Nuitka failed to create the CLI dist folder: {cli_dist_folder}")
+            sys.exit(1)
+        cli_artifact = cli_dist_folder / "videocr-cli.exe"
+        if cli_artifact.exists():
+            sign_file(args.signtool, args.sign_cert_name, cli_artifact)
 
     # --- Package for each target ---
     if args.target == 'cpu':
@@ -510,7 +523,7 @@ def main() -> None:
         targets_to_build = [args.target]
 
     for i, build_target in enumerate(targets_to_build):
-        package_target(build_target, args, releases_dir, gui_dist_folder, cli_dist_folder, paddle_version)
+        package_target(build_target, args, releases_dir, gui_dist_folder, cli_artifact, paddle_version)
         if i < len(targets_to_build) - 1:
             if "gpu" in build_target:
                 completed_target_name = build_target.replace("gpu-", "GPU-").replace("cuda", "CUDA-")
@@ -525,7 +538,10 @@ def main() -> None:
     print("Removing temporary compilation directories...")
     if gui_dist_folder:
         shutil.rmtree(gui_dist_folder)
-    shutil.rmtree(cli_dist_folder)
+    if cli_artifact.is_dir():
+        shutil.rmtree(cli_artifact)
+    elif cli_artifact.exists():
+        cli_artifact.unlink()
 
     print_header("All Builds Complete!")
     print(f"All outputs are located in the '{releases_dir}' folder.")

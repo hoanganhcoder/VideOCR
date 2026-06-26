@@ -48,6 +48,8 @@ chmod +x ./videocr/videocr-cli.bin
 ./videocr/videocr-cli.bin --video_path input.mp4 --output subtitle.srt --lang en
 ```
 
+The release archive is meant to be self-contained: after extraction, you run the binary directly and do not need to `pip install` PaddleOCR or download extra model files manually.
+
 ## Build
 
 Build the CLI package with:
