@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "VideOCR"
 dynamic = ["version"]
-description = "Extract hardcoded subtitles from videos via a simple GUI using machine learning."
+description = "Extract hardcoded subtitles from videos via a local GPU CLI using machine learning."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -25,13 +25,9 @@ dependencies = [
     "opencc",
     "Pillow",
     "psutil",
-    "PySimpleGUI",
+    "paddleocr",
     "thefuzz",
-    "wakepy",
     "wordninja-enhanced",
-    "PyTaskbarProgress @ git+https://github.com/timminator/PyTaskbar.git ; sys_platform == 'win32'",
-    "winotify ; sys_platform == 'win32'",
-    "plyer ; sys_platform != 'win32'",
 ]
 
 [dependency-groups]

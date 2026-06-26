@@ -20,13 +20,10 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from contextlib import nullcontext
 from typing import Callable
 
-from wakepy import keep
-
 from videocr import save_subtitles_to_file, utils
-from videocr.lang_dictionaries import GOOGLE_LENS_LANGS, PADDLEOCR_LANGS
+from videocr.lang_dictionaries import PADDLEOCR_LANGS
 
 
 # custom validators for argparse
@@ -95,29 +92,26 @@ def valid_alignment_name(arg: str) -> str | None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description='Extract subtitles from a video using PaddleOCR or Google Lens.')
+    parser = argparse.ArgumentParser(description='Extract subtitles from a video using local GPU PaddleOCR.')
 
     parser.add_argument('--video_path', type=valid_video_path, required=True, help='Path to the video file')
     parser.add_argument('--output', type=valid_output_path, default='subtitle.srt', help='Output SRT file path (default: subtitle.srt)')
-    parser.add_argument('--ocr_engine', type=str, choices=['paddleocr', 'google_lens'], default='paddleocr', help='OCR engine to use in the recognition step (default: paddleocr)')
     parser.add_argument('--lang', type=str, default='en', help='OCR language code (default: en)')
     parser.add_argument('--time_start', type=valid_time_string, default='0:00', help='Start time (MM:SS or HH:MM:SS)')
     parser.add_argument('--time_end', type=valid_time_string, default='', help='End time (MM:SS or HH:MM:SS)')
-    parser.add_argument('--conf_threshold', type=restricted_int(0, 100), default=75, help='Confidence threshold (PaddleOCR only, default: 75)')
+    parser.add_argument('--conf_threshold', type=restricted_int(0, 100), default=60, help='Confidence threshold (PaddleOCR only, default: 60 for higher recall)')
     parser.add_argument('--sim_threshold', type=restricted_int(0, 100), default=80, help='Similarity threshold (default: 80)')
     parser.add_argument('--max_merge_gap', type=restricted_float(min_val=0.0), default=0.09, help='Maximum time gap in seconds to merge similar subtitles (default: 0.09)')
     parser.add_argument('--use_fullframe', type=lambda x: x.lower() == 'true', default=False, help='Use full frame for OCR (default: false)')
-    parser.add_argument('--use_gpu', type=lambda x: x.lower() == 'true', default=False, help='Enable GPU usage (default: false)')
-    parser.add_argument('--use_angle_cls', type=lambda x: x.lower() == 'true', default=False, help='Enable Classification (PaddleOCR only, default: false)')
-    parser.add_argument('--use_server_model', type=lambda x: x.lower() == 'true', default=False, help='Enable usage of server model (default: false)')
+    parser.add_argument('--use_angle_cls', type=lambda x: x.lower() == 'true', default=True, help='Enable Classification (PaddleOCR only, default: true)')
     parser.add_argument('--brightness_threshold', type=restricted_int(0, 255), default=None, help='Brightness threshold')
-    parser.add_argument('--ssim_threshold', type=restricted_int(0, 100), default=92, help='SSIM similarity threshold for initial frame filtering in Step 1 (default: 92)')
+    parser.add_argument('--ssim_threshold', type=restricted_int(0, 100), default=100, help='SSIM similarity threshold for initial frame filtering in Step 1 (default: 100 for highest recall)')
     parser.add_argument('--subtitle_position', type=str, default='center', help='Subtitle position alignment (center (default), left, right, any)')
-    parser.add_argument('--frames_to_skip', type=restricted_int(min_val=0), default=1, help='Frames to skip (default: 1)')
+    parser.add_argument('--frames_to_skip', type=restricted_int(min_val=0), default=0, help='Frames to skip (default: 0 for highest recall)')
     parser.add_argument('--normalize_to_simplified_chinese', type=lambda x: x.lower() == 'true', default=True, help='Normalize Traditional Chinese characters to Simplified Chinese for ch (default: true)')
     parser.add_argument('--post_processing', type=lambda x: x.lower() == 'true', default=False, help='Enable post processing of subtitles (default: false)')
     parser.add_argument('--min_subtitle_duration', type=restricted_float(min_val=0.0), default=0.2, help='Minimum subtitle duration in seconds (default: 0.2)')
-    parser.add_argument('--ocr_image_max_width', type=restricted_int(min_val=1), default=720, help='Maximum image width used for OCR (default: 720)')
+    parser.add_argument('--ocr_image_max_width', type=restricted_int(min_val=0), default=0, help='Maximum image width used for OCR (default: 0 = no downscale)')
     parser.add_argument('--crop_x', type=int, default=None, help='(Zone 1) Crop start X')
     parser.add_argument('--crop_y', type=int, default=None, help='(Zone 1) Crop start Y')
     parser.add_argument('--crop_width', type=int, default=None, help='(Zone 1) Crop width')
@@ -128,15 +122,12 @@ def main() -> None:
     parser.add_argument('--crop_height2', type=int, default=None, help='(Zone 2) Crop height')
     parser.add_argument('--subtitle_alignment', type=valid_alignment_name, default=None, help='(Zone 1) Subtitle alignment. Allowed: bottom-left, bottom-center, bottom-right, middle-left, middle-center, middle-right, top-left, top-center, top-right')
     parser.add_argument('--subtitle_alignment2', type=valid_alignment_name, default=None, help='(Zone 2) Subtitle alignment. See --subtitle_alignment for allowed values.')
-    parser.add_argument('--allow_system_sleep', type=lambda x: x.lower() == 'true', default=False, help='Allow the system to sleep during processing (default: false)')
 
     args = parser.parse_args()
 
     try:
-        if args.ocr_engine == 'paddleocr' and args.lang.lower() not in (set().union(*PADDLEOCR_LANGS.values())):
+        if args.lang.lower() not in (set().union(*PADDLEOCR_LANGS.values())):
             raise ValueError(f"Unsupported language code '{args.lang}' for PaddleOCR.")
-        if args.ocr_engine == 'google_lens' and args.lang not in GOOGLE_LENS_LANGS:
-            raise ValueError(f"Unsupported language code '{args.lang}' for Google Lens.")
 
         if args.time_start and args.time_end:
             start_ms = utils.get_ms_from_time_str(args.time_start)
@@ -172,35 +163,28 @@ def main() -> None:
             elif not is_zone2_empty:
                 raise ValueError("Partial crop coordinates detected for Zone 2. You must provide ALL four: --crop_x2, --crop_y2, --crop_width2, and --crop_height2.")
 
-        disable_wakelock = args.allow_system_sleep or utils.is_running_in_container()
-        keep_awake_manager = nullcontext() if disable_wakelock else keep.running()
-
-        with keep_awake_manager:
-            save_subtitles_to_file(
-                video_path=args.video_path,
-                file_path=args.output,
-                ocr_engine=args.ocr_engine,
-                lang=args.lang,
-                time_start=args.time_start,
-                time_end=args.time_end,
-                conf_threshold=args.conf_threshold,
-                sim_threshold=args.sim_threshold,
-                max_merge_gap_sec=args.max_merge_gap,
-                use_fullframe=args.use_fullframe,
-                use_gpu=args.use_gpu,
-                use_angle_cls=args.use_angle_cls,
-                use_server_model=args.use_server_model,
-                brightness_threshold=args.brightness_threshold,
-                ssim_threshold=args.ssim_threshold,
-                subtitle_position=args.subtitle_position,
-                frames_to_skip=args.frames_to_skip,
-                crop_zones=crop_zones,
-                normalize_to_simplified_chinese=args.normalize_to_simplified_chinese,
-                post_processing=args.post_processing,
-                min_subtitle_duration_sec=args.min_subtitle_duration,
-                ocr_image_max_width=args.ocr_image_max_width,
-                subtitle_alignments=[args.subtitle_alignment, args.subtitle_alignment2]
-            )
+        save_subtitles_to_file(
+            video_path=args.video_path,
+            file_path=args.output,
+            lang=args.lang,
+            time_start=args.time_start,
+            time_end=args.time_end,
+            conf_threshold=args.conf_threshold,
+            sim_threshold=args.sim_threshold,
+            max_merge_gap_sec=args.max_merge_gap,
+            use_fullframe=args.use_fullframe,
+            use_angle_cls=args.use_angle_cls,
+            brightness_threshold=args.brightness_threshold,
+            ssim_threshold=args.ssim_threshold,
+            subtitle_position=args.subtitle_position,
+            frames_to_skip=args.frames_to_skip,
+            crop_zones=crop_zones,
+            normalize_to_simplified_chinese=args.normalize_to_simplified_chinese,
+            post_processing=args.post_processing,
+            min_subtitle_duration_sec=args.min_subtitle_duration,
+            ocr_image_max_width=args.ocr_image_max_width,
+            subtitle_alignments=[args.subtitle_alignment, args.subtitle_alignment2]
+        )
     except ValueError as e:
         print(f"Error: {e}")
         sys.exit(1)

@@ -1,20 +1,16 @@
 from __future__ import annotations
 
-import ast
 import concurrent.futures
-import json
 import os
 import queue
-import re
 import shutil
 import threading
+import time
 from typing import Any, cast
 
 import av
 import fast_ssim  # type: ignore
 import numpy as np
-import wordninja_enhanced as wordninja  # type: ignore
-from PIL import Image
 
 from . import utils
 from .models import PredictedFrames, PredictedSubtitle
@@ -25,8 +21,6 @@ class Video:
     path: str
     lang: str
     use_fullframe: bool
-    paddleocr_path: str
-    google_lens_path: str
     post_processing: bool
     det_model_dir: str
     rec_model_dir: str
@@ -42,13 +36,11 @@ class Video:
     start_time_offset_ms: float
     avg_frame_duration_ms: float
 
-    def __init__(self, path: str, paddleocr_path: str, det_model_dir: str, rec_model_dir: str, cls_model_dir: str, google_lens_path: str) -> None:
+    def __init__(self, path: str, det_model_dir: str, rec_model_dir: str, cls_model_dir: str) -> None:
         self.path = path
-        self.paddleocr_path = paddleocr_path
         self.det_model_dir = det_model_dir
         self.rec_model_dir = rec_model_dir
         self.cls_model_dir = cls_model_dir
-        self.google_lens_path = google_lens_path
         self.frame_timestamps = {}
         self.start_time_offset_ms = 0.0
         self.avg_frame_duration_ms = 0.0
@@ -59,7 +51,7 @@ class Video:
         self.duration_ms = props['duration_ms']
         self.start_time_offset_ms = props['start_time_offset_ms']
 
-    def run_ocr(self, use_gpu: bool, ocr_engine: str, lang: str, use_angle_cls: bool, time_start: str, time_end: str, conf_threshold: int,
+    def run_ocr(self, lang: str, use_angle_cls: bool, time_start: str, time_end: str, conf_threshold: int,
                 use_fullframe: bool, brightness_threshold: int | None, ssim_threshold: int, subtitle_position: str, frames_to_skip: int,
                 crop_zones: list[dict[str, int]], ocr_image_max_width: int, normalize_to_simplified_chinese: bool) -> None:
         conf_threshold_ratio = conf_threshold / 100
@@ -151,15 +143,15 @@ class Video:
             val_zone['scale_str'] = f"{target_w}:{target_h}:flags=area:threads=1"
 
         temp_dir = utils.create_clean_temp_dir()
+        stage_timers: dict[str, float] = {"decode": 0.0, "detect": 0.0, "recognize": 0.0}
 
         try:
             raw_queue: queue.Queue[Any] = queue.Queue(maxsize=100)
             processed_queue: queue.Queue[Any] = queue.Queue(maxsize=100)
-            write_queue: queue.Queue[Any] = queue.Queue(maxsize=200)
             start_index_queue: queue.Queue[Any] = queue.Queue()
             stop_event = threading.Event()
-            drain_event = threading.Event()
             error_list: list[Exception] = []
+            stitched_batches: list[dict[str, Any]] = []
 
             def producer_thread() -> None:
                 try:
@@ -174,7 +166,9 @@ class Video:
                         first_queued = False
 
                         while not stop_event.is_set():
+                            decode_start = time.perf_counter()
                             success, raw_frame, timestamp_ms = v.read()
+                            stage_timers["decode"] += time.perf_counter() - decode_start
 
                             if not success:
                                 break
@@ -317,44 +311,17 @@ class Video:
                     error_list.append(e)
                     stop_event.set()
 
-            def writer_thread() -> None:
-                try:
-                    while not stop_event.is_set():
-                        try:
-                            item = write_queue.get(timeout=0.5)
-                        except queue.Empty:
-                            if drain_event.is_set():
-                                break
-                            continue
-
-                        frame_path, canvas_w, canvas_h, draw_instructions = item
-                        canvas = np.zeros((canvas_h, canvas_w, 3), dtype=np.uint8)
-                        for img, x, y in draw_instructions:
-                            h, w = img.shape[:2]
-                            canvas[y:y + h, x:x + w] = img
-
-                        Image.fromarray(canvas).save(frame_path, quality=80)
-
-                except Exception as e:
-                    error_list.append(e)
-                    stop_event.set()
-
             # Start Threads
             producer = threading.Thread(target=producer_thread)
             producer.start()
 
-            num_workers = num_writers = (os.cpu_count() or 1) // 4 + 1
+            cpu_count = os.cpu_count() or 2
+            num_workers = max(2, min(4, cpu_count))
             workers: list[threading.Thread] = []
             for _ in range(num_workers):
                 t = threading.Thread(target=worker_thread)
                 t.start()
                 workers.append(t)
-
-            writers: list[threading.Thread] = []
-            for _ in range(num_writers):
-                t = threading.Thread(target=writer_thread)
-                t.start()
-                writers.append(t)
 
             MAX_STITCH_WIDTH = 1500
             MAX_STITCH_HEIGHT = 1500
@@ -365,16 +332,19 @@ class Video:
             for z_idx, z in enumerate(self.validated_zones):
                 batch_limits[z_idx] = utils.get_batch_limit(z['w'], z['h'], MAX_STITCH_WIDTH, MAX_STITCH_HEIGHT, GRID_SPACING)
 
-            def flush_batch(batch: list[Any], counter: int, zone_idx: int, prefix: str, out_dir: str, target_map: dict[str, Any]) -> int:
-                queue_args = utils.prepare_stitch_batch(batch, counter, zone_idx, prefix, out_dir, target_map, MAX_STITCH_WIDTH, GRID_SPACING, FILENAME_ZERO_PADDING)
-                write_queue.put(queue_args)
+            def flush_batch(batch: list[Any], counter: int, zone_idx: int, prefix: str, target_map: dict[str, Any]) -> int:
+                filepath, canvas_w, canvas_h, draw_instructions = utils.prepare_stitch_batch(batch, counter, zone_idx, prefix, temp_dir, target_map, MAX_STITCH_WIDTH, GRID_SPACING, FILENAME_ZERO_PADDING)
+                canvas = np.zeros((canvas_h, canvas_w, 3), dtype=np.uint8)
+                for img, x, y in draw_instructions:
+                    h, w = img.shape[:2]
+                    canvas[y:y + h, x:x + w] = img
+                stitched_batches.append({
+                    "img": canvas,
+                    "mapping": target_map[os.path.basename(filepath)],
+                })
                 return counter + 1
 
             # Consumer Logic
-            det_stitched_dir = os.path.join(temp_dir, "det_stitched")
-            os.makedirs(det_stitched_dir, exist_ok=True)
-
-            det_stitch_map: dict[str, list[dict[str, Any]]] = {}
             det_counter = 0
             det_batches: dict[int, list[Any]] = {0: [], 1: []}
 
@@ -437,14 +407,14 @@ class Video:
                                     })
 
                                     if len(det_batches[zone_idx]) >= batch_limits[zone_idx]:
-                                        det_counter = flush_batch(det_batches[zone_idx], det_counter, zone_idx, "det_stitched", det_stitched_dir, det_stitch_map)
+                                        det_counter = flush_batch(det_batches[zone_idx], det_counter, zone_idx, "det_stitched", stitched_batches)
                                         det_batches[zone_idx] = []
 
                             expected_index += 1
 
                     for z_idx in [0, 1]:
                         if det_batches[z_idx]:
-                            det_counter = flush_batch(det_batches[z_idx], det_counter, z_idx, "det_stitched", det_stitched_dir, det_stitch_map)
+                            det_counter = flush_batch(det_batches[z_idx], det_counter, z_idx, "det_stitched", stitched_batches)
 
                     if not error_list and expected_index > 0:
                         last_idx = expected_index - 1
@@ -467,8 +437,6 @@ class Video:
 
                 if is_aborting:
                     stop_event.set()
-                else:
-                    drain_event.set()
 
                 while not raw_queue.empty():
                     try:
@@ -482,17 +450,8 @@ class Video:
                     except queue.Empty:
                         break
 
-                if is_aborting:
-                    while not write_queue.empty():
-                        try:
-                            write_queue.get_nowait()
-                        except queue.Empty:
-                            break
-
                 producer.join()
                 for w in workers:
-                    w.join()
-                for w in writers:
                     w.join()
 
                 if error_list:
@@ -513,86 +472,23 @@ class Video:
             # --------------------------------------------------------
             # Detection pass and SSIM filtering on detected text boxes
             # --------------------------------------------------------
-            TIGHT_BOX_SSIM_THRESHOLD = 0.85
-            total_stitched_frames = sum(len(mappings) for mappings in det_stitch_map.values())
+            TIGHT_BOX_SSIM_THRESHOLD = 0.99
+            total_stitched_frames = len(stitched_batches)
             print(f"Running Text-Detection-Only pass on {total_stitched_frames} filtered frame(s) stitched into {det_counter} image grid(s)...", flush=True)
 
-            det_res_dir = os.path.join(temp_dir, "det_results")
-            os.makedirs(det_res_dir, exist_ok=True)
+            paddleocr_engine = self._create_paddleocr_engine(use_angle_cls)
 
-            args = [
-                self.paddleocr_path,
-                "text_detection",
-                "--input", det_stitched_dir,
-                "--model_dir", self.det_model_dir,
-                "--model_name", os.path.basename(self.det_model_dir),
-                "--save_path", det_res_dir
-            ]
-
-            print("Starting PaddleOCR...", flush=True)
-
-            for line in utils.stream_cli_process(args, "paddleocr_error.log"):
-                if "ppocr INFO: Processed item" in line:
-                    match = re.search(r"Processed item (\d+)", line)
-                    if match:
-                        current_item = match.group(1)
-                        print(f"\rStep 2/3: Performing Text-Detection on image {current_item} of {det_counter}", end="", flush=True)
-            print()
-
-            # Parse JSON Outputs and unstitch coordinates
-            parsed_detections: dict[int, list[Any]] = {0: [], 1: []}
-
-            for json_file in os.listdir(det_res_dir):
-                if not json_file.endswith('.json'):
-                    continue
-
-                with open(os.path.join(det_res_dir, json_file), encoding='utf-8') as f:
-                    data = json.load(f)
-
-                stitched_filename = os.path.basename(data["input_path"])
-                if stitched_filename not in det_stitch_map:
-                    continue
-
-                mapping = det_stitch_map[stitched_filename]
-                zone_idx = mapping[0]["zone_idx"]
-
-                temp_polys_dict: dict[int, list[Any]] = {m["frame_idx"]: [] for m in mapping}
-
-                dt_polys = data["dt_polys"]
-                dt_scores = data["dt_scores"]
-
-                for poly, score in zip(dt_polys, dt_scores):
-                    for adjusted_poly, m in utils.unstitch_polygon(poly, mapping):
-                        temp_polys_dict[m["frame_idx"]].append({"poly": adjusted_poly, "score": score})
-
-                for m in mapping:
-                    polys_data = temp_polys_dict[m["frame_idx"]]
-                    frame_score = sum(p["score"] for p in polys_data) / len(polys_data) if polys_data else 0.0
-                    extracted_polygons = [p["poly"] for p in polys_data]
-
-                    parsed_detections[zone_idx].append((m["frame_idx"], extracted_polygons, frame_score, m))
-
-            for z_idx in parsed_detections:
-                parsed_detections[z_idx].sort(key=lambda x: x[0])
+            detect_start = time.perf_counter()
+            parsed_detections = self._detect_stitched_batches(paddleocr_engine, stitched_batches)
+            stage_timers["detect"] += time.perf_counter() - detect_start
 
             frames_processed = 0
             frames_deleted_count = 0
             next_print_target = 15
 
-            rec_images_dir = os.path.join(temp_dir, "rec_images")
-            os.makedirs(rec_images_dir, exist_ok=True)
-
             empty_frames_meta: set[tuple[int, int]] = set()
             surviving_frames_meta: set[tuple[int, int]] = set()
-            rec_image_map: dict[str, dict[str, int]] = {}
-            rec_counter = 0
-
-            drain_event.clear()
-            rec_writers: list[threading.Thread] = []
-            for _ in range(max(1, (os.cpu_count() or 1) - 1)):
-                t = threading.Thread(target=writer_thread)
-                t.start()
-                rec_writers.append(t)
+            rec_candidates: list[dict[str, Any]] = []
 
             success = False
 
@@ -685,17 +581,11 @@ class Video:
 
                             for item in surviving_items:
                                 surviving_frames_meta.add((item["frame_idx"], z_idx))
-
-                                filename = f"rec_image_{rec_counter:0{FILENAME_ZERO_PADDING}d}_zone{z_idx}.jpg"
-                                filepath = os.path.join(rec_images_dir, filename)
-                                h, w = item["img"].shape[:2]
-                                write_queue.put((filepath, w, h, [(item["img"], 0, 0)]))
-
-                                rec_image_map[filename] = {
+                                rec_candidates.append({
                                     "frame_idx": item["frame_idx"],
-                                    "zone_idx": z_idx
-                                }
-                                rec_counter += 1
+                                    "zone_idx": z_idx,
+                                    "img": item["img"],
+                                })
 
                             frames_processed += len(ssim_args[1])
 
@@ -716,23 +606,13 @@ class Video:
 
                 if is_aborting:
                     stop_event.set()
-                else:
-                    drain_event.set()
-
-                if is_aborting:
-                    while not write_queue.empty():
-                        try:
-                            write_queue.get_nowait()
-                        except queue.Empty:
-                            break
-
-                for w in rec_writers:
-                    w.join()
 
                 if error_list:
                     raise error_list[0]
 
             print(f"\nFiltered out {frames_deleted_count} redundant frame(s) via Text-Detection and tight-box SSIM analysis.", flush=True)
+
+            rec_counter = len(rec_candidates)
 
             if rec_counter == 0:
                 return
@@ -740,119 +620,11 @@ class Video:
             # --------------------------------------------------------
             # Recognition Pass
             # --------------------------------------------------------
-            rec_ocr_outputs: dict[str, list[Any]] = {}
-            ocr_image_index = 0
-
-            if ocr_engine == "google_lens":
-                args = [
-                    self.google_lens_path,
-                    rec_images_dir,
-                    self.lang,
-                    "--get-coords",
-                    "--oneline",
-                    "-q",
-                ]
-
-                print("Starting Google Lens CLI...", flush=True)
-
-                for line in utils.stream_cli_process(args, "google_lens_error.log"):
-                    line = line.strip()
-                    if not line or not line.startswith('{') or '"file"' not in line:
-                        continue
-
-                    data = json.loads(line)
-                    stitched_filename = data["file"]
-
-                    if stitched_filename not in rec_image_map:
-                        continue
-
-                    grid_w = data["dimensions"]["original_width"]
-                    grid_h = data["dimensions"]["original_height"]
-
-                    results: list[list[Any]] = []
-                    for word_item in data["words"]:
-                        text = word_item["text"]
-                        separator = word_item["separator"]
-                        geom = word_item["geometry"]
-
-                        if not geom:
-                            continue
-
-                        cx = geom["center_x"] * grid_w
-                        cy = geom["center_y"] * grid_h
-                        w = geom["width"] * grid_w
-                        h = geom["height"] * grid_h
-
-                        x1, x2 = cx - w / 2.0, cx + w / 2.0
-                        y1, y2 = cy - h / 2.0, cy + h / 2.0
-                        box = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
-
-                        combined_text = text + separator
-                        results.append([box, (combined_text, 1.0)])
-
-                    rec_ocr_outputs[stitched_filename] = results
-                    ocr_image_index += 1
-                    print(f"\rStep 3/3: Performing OCR on image {ocr_image_index} of {len(rec_image_map)}", end="", flush=True)
-                print()
-
-            elif ocr_engine == "paddleocr":
-                args = [
-                    self.paddleocr_path,
-                    "ocr",
-                    "--input", rec_images_dir,
-                    "--device", "gpu" if use_gpu else "cpu",
-                    "--use_textline_orientation", "true" if use_angle_cls else "false",
-                    "--use_doc_orientation_classify", "false",
-                    "--use_doc_unwarping", "false",
-                    "--lang", self.lang,
-                    "--text_detection_model_dir", self.det_model_dir,
-                    "--text_detection_model_name", os.path.basename(self.det_model_dir),
-                    "--text_recognition_model_dir", self.rec_model_dir,
-                    "--text_recognition_model_name", os.path.basename(self.rec_model_dir),
-                ]
-
-                if use_angle_cls:
-                    args += ["--textline_orientation_model_dir", self.cls_model_dir]
-                    args += ["--textline_orientation_model_name", os.path.basename(self.cls_model_dir)]
-
-                print("Starting PaddleOCR...", flush=True)
-
-                current_image = None
-                for line in utils.stream_cli_process(args, "paddleocr_error.log"):
-                    line = line.strip()
-
-                    if "ppocr INFO: **********" in line:
-                        match = re.search(r"\*+(.+?)\*+$", line)
-                        if match:
-                            current_image = os.path.basename(match.group(1)).strip()
-                            rec_ocr_outputs[current_image] = []
-                            ocr_image_index += 1
-                            print(f"\rStep 3/3: Performing OCR on image {ocr_image_index} of {len(rec_image_map)}", end="", flush=True)
-                    elif current_image and '[[' in line:
-                        try:
-                            match = re.search(r"ppocr INFO:\s*(\[.+\])", line)
-                            if match:
-                                parsed = ast.literal_eval(match.group(1))
-                                rec_ocr_outputs[current_image].append(parsed)
-                        except Exception as e:
-                            print(f"Error parsing OCR for {current_image}: {e}", flush=True)
-                print()
-
-            # Map 2D coordinates
-            ocr_outputs: dict[tuple[int, int], list[Any]] = {}
-
-            for filename, results in rec_ocr_outputs.items():
-                if filename not in rec_image_map:
-                    continue
-
-                m = rec_image_map[filename]
-                coord_key = (m["frame_idx"], m["zone_idx"])
-
-                if coord_key not in ocr_outputs:
-                    ocr_outputs[coord_key] = []
-
-                for word_pred in results:
-                    ocr_outputs[coord_key].append([word_pred[0], word_pred[1]])
+            recognize_start = time.perf_counter()
+            print("Starting PaddleOCR (in-memory)...", flush=True)
+            ocr_outputs = self._recognize_candidates_in_memory(paddleocr_engine, rec_candidates, use_angle_cls)
+            print()
+            stage_timers["recognize"] += time.perf_counter() - recognize_start
 
             active_frame_coords = surviving_frames_meta | empty_frames_meta
 
@@ -862,7 +634,7 @@ class Video:
                 ocr_result = ocr_outputs.get((frame_index, zone_index), [])
                 pred_data = [ocr_result] if ocr_result else [[]]
 
-                predicted_frame = PredictedFrames(ocr_engine, frame_index, pred_data, conf_threshold_ratio, zone_index, lang, normalize_to_simplified_chinese)
+                predicted_frame = PredictedFrames(frame_index, pred_data, conf_threshold_ratio, zone_index, lang, normalize_to_simplified_chinese)
                 frame_predictions_dict[zone_index][frame_index] = predicted_frame
 
             frame_predictions_list: dict[int, list[PredictedFrames]] = {}
@@ -886,6 +658,14 @@ class Video:
 
             self.pred_frames_zone1 = frame_predictions_list.get(0, [])
             self.pred_frames_zone2 = frame_predictions_list.get(1, [])
+
+            print(
+                "Stage timings: "
+                f"decode={stage_timers['decode']:.2f}s, "
+                f"detect={stage_timers['detect']:.2f}s, "
+                f"recognize={stage_timers['recognize']:.2f}s",
+                flush=True
+            )
 
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1039,3 +819,106 @@ class Video:
         next_start_ms, _ = self._get_subtitle_ms_times(next_sub)
         gap_ms = next_start_ms - last_end_ms
         return gap_ms <= (max_merge_gap_sec * 1000)
+
+    def _create_paddleocr_engine(self, use_angle_cls: bool) -> Any:
+        try:
+            from paddleocr import PaddleOCR  # type: ignore
+        except Exception as e:
+            raise SystemExit(
+                "Unsupported Hardware Error: PaddleOCR is not installed. Install paddleocr and paddlepaddle-gpu in Colab."
+            ) from e
+
+        init_kwargs: dict[str, Any] = {
+            "use_gpu": True,
+            "lang": self.lang,
+            "show_log": False,
+            "use_angle_cls": use_angle_cls,
+            "det_model_dir": self.det_model_dir,
+            "rec_model_dir": self.rec_model_dir,
+            "cls_model_dir": self.cls_model_dir,
+        }
+
+        return PaddleOCR(**init_kwargs)
+
+    def _detect_stitched_batches(self, ocr: Any, stitched_batches: list[dict[str, Any]]) -> dict[int, list[Any]]:
+        parsed_detections: dict[int, list[Any]] = {0: [], 1: []}
+        total = len(stitched_batches)
+
+        for idx, batch in enumerate(stitched_batches, 1):
+            result = ocr.ocr(batch["img"], det=True, rec=False, cls=False)
+            det_polys = self._normalize_detection_result(result)
+            mapping = batch["mapping"]
+            zone_idx = mapping[0]["zone_idx"]
+
+            temp_polys_dict: dict[int, list[Any]] = {m["frame_idx"]: [] for m in mapping}
+
+            for poly, score in det_polys:
+                for adjusted_poly, m in utils.unstitch_polygon(poly, mapping):
+                    temp_polys_dict[m["frame_idx"]].append({"poly": adjusted_poly, "score": score})
+
+            for m in mapping:
+                polys_data = temp_polys_dict[m["frame_idx"]]
+                frame_score = sum(p["score"] for p in polys_data) / len(polys_data) if polys_data else 0.0
+                extracted_polygons = [p["poly"] for p in polys_data]
+                parsed_detections[zone_idx].append((m["frame_idx"], extracted_polygons, frame_score, m))
+
+            print(f"\rStep 2/3: Performing Text-Detection on image {idx} of {total}", end="", flush=True)
+
+        print()
+        for z_idx in parsed_detections:
+            parsed_detections[z_idx].sort(key=lambda x: x[0])
+        return parsed_detections
+
+    def _recognize_candidates_in_memory(self, ocr: Any, rec_candidates: list[dict[str, Any]], use_angle_cls: bool) -> dict[tuple[int, int], list[Any]]:
+        ocr_outputs: dict[tuple[int, int], list[Any]] = {}
+        total = len(rec_candidates)
+
+        for idx, candidate in enumerate(rec_candidates, 1):
+            result = ocr.ocr(candidate["img"], det=True, rec=True, cls=use_angle_cls)
+            normalized = self._normalize_paddleocr_result(result)
+            coord_key = (candidate["frame_idx"], candidate["zone_idx"])
+            ocr_outputs[coord_key] = normalized
+            print(f"\rStep 3/3: Performing OCR on image {idx} of {total}", end="", flush=True)
+
+        return ocr_outputs
+
+    def _normalize_detection_result(self, result: Any) -> list[tuple[list[list[float]], float]]:
+        normalized: list[tuple[list[list[float]], float]] = []
+        if not result:
+            return normalized
+
+        output = result[0] if isinstance(result, list) and len(result) == 1 and isinstance(result[0], list) else result
+
+        for item in output:
+            if not item:
+                continue
+
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                box = item[0]
+                score = item[1]
+
+                if isinstance(box, (list, tuple)) and isinstance(score, (int, float)):
+                    normalized.append(([[float(pt[0]), float(pt[1])] for pt in box], float(score)))
+
+        return normalized
+
+    def _normalize_paddleocr_result(self, result: Any) -> list[Any]:
+        normalized: list[Any] = []
+        if not result:
+            return normalized
+
+        output = result[0] if isinstance(result, list) and len(result) == 1 and isinstance(result[0], list) else result
+
+        for item in output:
+            if not item:
+                continue
+
+            if isinstance(item, (list, tuple)) and len(item) >= 2 and isinstance(item[0], (list, tuple)):
+                box = item[0]
+                text_info = item[1]
+                if isinstance(text_info, (list, tuple)) and len(text_info) >= 2:
+                    text = str(text_info[0])
+                    score = float(text_info[1])
+                    normalized.append([[[float(pt[0]), float(pt[1])] for pt in box], (text, score)])
+
+        return normalized

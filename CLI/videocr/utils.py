@@ -5,9 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-from collections.abc import Iterator
-from typing import IO, Any
+from typing import Any
 
 import av
 import fast_ssim  # type: ignore
@@ -85,9 +83,9 @@ def is_on_same_line(word1: PredictedText, word2: PredictedText) -> bool:
 
 def is_language_rtl(lang: str) -> bool:
     """Checks if a given language code is written Right-to-Left (RTL)."""
-    google_lens_extra_rtl = {"iw", "yi", "dv", "syr"}
+    extra_rtl_languages = {"iw", "yi", "dv", "syr"}
 
-    return lang in PADDLEOCR_LANGS["arabic"] or lang in google_lens_extra_rtl
+    return lang in PADDLEOCR_LANGS["arabic"] or lang in extra_rtl_languages
 
 
 def extract_non_chinese_segments(text: str) -> list[tuple[str, str]]:
@@ -113,31 +111,15 @@ def extract_non_chinese_segments(text: str) -> list[tuple[str, str]]:
     return segments
 
 
-def find_executable(program_name: str) -> str:
-    """Finds an executable inside a directory starting with the program name."""
-    program_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
-    ext = ".exe" if sys.platform == "win32" else ".bin"
-    executable_name = f"{program_name}{ext}"
-
-    for entry in os.listdir(program_dir):
-        if entry.lower().startswith(f"{program_name.lower()}-"):
-            path = os.path.join(program_dir, entry, executable_name)
-            if os.path.isfile(path):
-                return path
-
-    raise FileNotFoundError(f"Could not find {executable_name} in any folder starting with '{program_name}'")
-
-
-def resolve_model_dirs(lang: str, use_server_model: bool) -> tuple[str, str, str]:
-    """Resolves the model directory for the specified language and mode."""
+def resolve_model_dirs(lang: str) -> tuple[str, str, str]:
+    """Resolves the model directory for the specified language."""
     program_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
     base_path = os.path.join(program_dir, "PaddleOCR.PP-OCRv5.support.files")
 
     det_path = os.path.join(base_path, "det")
     rec_path = os.path.join(base_path, "rec")
     cls_path = os.path.join(base_path, "cls", "PP-LCNet_x1_0_textline_ori")
-
-    mode = "server" if use_server_model else "mobile"
+    mode = "mobile"
 
     # DET
     if lang == "ka":
@@ -170,8 +152,8 @@ def resolve_model_dirs(lang: str, use_server_model: bool) -> tuple[str, str, str
     )
 
 
-def perform_hardware_check(paddleocr_path: str, use_gpu: bool) -> None:
-    """Checks if the current system supports the hardware requirements."""
+def perform_hardware_check() -> None:
+    """Checks whether PaddleOCR and CUDA-capable Paddle are available."""
     error_prefix = "Unsupported Hardware Error:"
     warning_prefix = "Hardware Check Warning:"
 
@@ -199,68 +181,31 @@ def perform_hardware_check(paddleocr_path: str, use_gpu: bool) -> None:
         except Exception as e:
             print(f"{warning_prefix} Could not determine CPU AVX support due to an error: {e}. Functionality is uncertain.", flush=True)
 
-    CUDA_COMPATIBILITY_MAP = {
-        "CUDA-11.8": (6.1, 8.9) if sys.platform == "win32" else (6.0, 8.9),
-        "CUDA-12.9": (7.5, 12.0),
-    }
-
-    CUDA_DRIVER_MAP = {
-        "CUDA-11.8": "451.22" if sys.platform == "win32" else "450.36.06",
-        "CUDA-12.9": "527.41" if sys.platform == "win32" else "525.60.13",
-    }
-
-    def parse_version(v_str: str) -> tuple[int, ...]:
-        return tuple(map(int, v_str.split('.')))
-
-    def check_gpu() -> None:
-        try:
-            command = ["nvidia-smi", "--query-gpu=driver_version,compute_cap", "--format=csv,noheader"]
-            result = subprocess.run(command, capture_output=True, text=True, check=True, encoding='utf-8')
-
-            first_gpu_info = result.stdout.strip().split('\n')[0]
-            if not first_gpu_info:
-                raise SystemExit(f"{error_prefix} GPU mode enabled, but 'nvidia-smi' returned no GPU info.")
-
-            driver_version_str, compute_cap_str = [item.strip() for item in first_gpu_info.split(',')]
-            compute_capability = float(compute_cap_str)
-
-            detected_cuda_version = next((v for v in CUDA_COMPATIBILITY_MAP if v in paddleocr_path), None)
-
-            if detected_cuda_version:
-                # Check Compute Capability
-                min_cc, max_cc = CUDA_COMPATIBILITY_MAP[detected_cuda_version]
-                if not (min_cc <= compute_capability <= max_cc):
-                    raise SystemExit(
-                        f"{error_prefix} GPU compute capability is {compute_capability}, but this build "
-                        f"({detected_cuda_version}) requires a value between {min_cc} and {max_cc}."
-                    )
-
-                # Check NVIDIA Driver Version
-                required_driver = CUDA_DRIVER_MAP[detected_cuda_version]
-                if parse_version(driver_version_str) < parse_version(required_driver):
-                    raise SystemExit(
-                        f"{error_prefix} NVIDIA driver version is {driver_version_str}, but this build "
-                        f"({detected_cuda_version}) requires version {required_driver} or newer."
-                    )
-
-        except Exception as e:
-            print(f"{warning_prefix} Could not determine GPU support due to an error: {e}. Functionality is uncertain.", flush=True)
-
     check_cpu()
 
-    build_folder_name = os.path.basename(os.path.dirname(paddleocr_path))
-
-    if use_gpu and 'GPU' in build_folder_name.upper():
-        check_gpu()
-
-
-def read_pipe(pipe: IO[str], output_list: list[str]) -> None:
-    """Reads lines from a pipe and appends them to a list."""
     try:
-        for line in iter(pipe.readline, ''):
-            output_list.append(line)
-    finally:
-        pipe.close()
+        import paddle  # type: ignore
+    except Exception as e:
+        raise SystemExit(
+            f"{error_prefix} Paddle is not installed. Install paddlepaddle-gpu and paddleocr in your Colab environment."
+        ) from e
+
+    try:
+        import paddleocr  # type: ignore  # noqa: F401
+    except Exception as e:
+        raise SystemExit(
+            f"{error_prefix} PaddleOCR is not installed. Install paddleocr in your Colab environment."
+        ) from e
+
+    if not paddle.device.is_compiled_with_cuda():
+        raise SystemExit(
+            f"{error_prefix} Paddle is not compiled with CUDA. Install a GPU-enabled paddlepaddle build."
+        )
+
+    try:
+        paddle.utils.run_check()
+    except Exception as e:
+        print(f"{warning_prefix} Paddle run check reported an issue: {e}. Functionality is uncertain.", flush=True)
 
 
 def is_process_running(pid: int) -> bool:
@@ -289,7 +234,7 @@ def create_clean_temp_dir() -> str:
     """Cleans up orphaned temporary directories from previous crashed runs and creates a fresh one for the current process."""
     current_pid = os.getpid()
     temp_prefix = f"videocr_temp_{current_pid}_"
-    base_temp = tempfile.gettempdir()
+    base_temp = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
 
     for name in os.listdir(base_temp):
         if name.startswith("videocr_temp_"):
@@ -427,53 +372,6 @@ def unstitch_polygon(poly: list[list[float]], mapping: list[dict[str, Any]]) -> 
         intersections.append((adjusted_poly, best_m))
 
     return intersections
-
-
-def stream_cli_process(args: list[str], log_name: str) -> Iterator[str]:
-    """Executes a CLI process, yields its stdout lines, and handles errors/logging."""
-    cli_env = os.environ.copy()
-    cli_env["PYTHONIOENCODING"] = "utf-8"
-    cli_env["PYTHONUNBUFFERED"] = "1"
-
-    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=cli_env, bufsize=1)
-
-    stderr_lines: list[str] = []
-    stderr_thread = threading.Thread(target=read_pipe, args=(process.stderr, stderr_lines))
-    stderr_thread.start()
-
-    stdout_lines: list[str] = []
-    is_interrupted = False
-
-    try:
-        assert process.stdout is not None
-        for line in iter(process.stdout.readline, ''):
-            stdout_lines.append(line)
-            yield line
-    except KeyboardInterrupt:
-        is_interrupted = True
-        if process.poll() is None:
-            process.terminate()
-            process.wait()
-        raise
-    finally:
-        if process.stdout:
-            process.stdout.close()
-        exit_code = process.wait()
-        stderr_thread.join()
-
-        if exit_code != 0 and not is_interrupted:
-            full_stdout = "".join(stdout_lines)
-            full_stderr = "".join(stderr_lines)
-            command_str = ' '.join(args)
-            log_message = (
-                f"Process failed with exit code {exit_code}.\n"
-                f"Command: {command_str}\n\n"
-                f"--- STDOUT ---\n{full_stdout}\n\n"
-                f"--- STDERR ---\n{full_stderr}\n"
-            )
-            log_file_path = log_error(log_message, log_name=log_name)
-            print(f"\nError: Process failed. See the log file for technical details:\n{log_file_path}", flush=True)
-            sys.exit(1)
 
 
 def get_line_rects(polys: list[list[list[float]]]) -> list[list[float]]:

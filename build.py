@@ -37,12 +37,6 @@ PADDLE_URLS: dict[str, dict[str, str | list[str]]] = {
     }
 }
 
-CHROME_LENS_URLS: dict[str, str] = {
-    "Windows": "https://github.com/timminator/Chrome-Lens-OCR/releases/download/v{version}/Chrome-Lens-OCR-v{version}.7z",
-    "Linux": "https://github.com/timminator/Chrome-Lens-OCR/releases/download/v{version}/Chrome-Lens-OCR-v{version}-Linux.7z"
-}
-
-
 # --- Helper Functions ---
 def get_latest_paddle_version() -> str:
     """Fetches the latest version tag for PaddleOCR."""
@@ -52,17 +46,6 @@ def get_latest_paddle_version() -> str:
 
     tag = str(r.json()["tag_name"])
     return tag.lstrip("v")
-
-
-def get_latest_chrome_lens_version() -> str:
-    """Fetches the latest version tag for Chrome-Lens-OCR."""
-    url = "https://api.github.com/repos/timminator/Chrome-Lens-OCR/releases/latest"
-    r = requests.get(url, timeout=15)
-    r.raise_for_status()
-
-    tag = str(r.json()["tag_name"])
-    return tag.lstrip("v")
-
 
 def print_header(message: str) -> None:
     """Prints a formatted header."""
@@ -289,7 +272,7 @@ def create_windows_installer(final_app_path: Path, args: argparse.Namespace) -> 
 
 
 # --- Main Build Logic ---
-def package_target(build_target: str, args: argparse.Namespace, releases_dir: Path, base_gui_dist: Path | None, base_cli_dist: Path, paddle_version: str, chrome_lens_version: str) -> None:
+def package_target(build_target: str, args: argparse.Namespace, releases_dir: Path, base_gui_dist: Path | None, base_cli_dist: Path, paddle_version: str) -> None:
     """Packages a single distribution for the specified target using pre-compiled files."""
 
     is_cli_only = args.cli_only.lower() == 'true'
@@ -334,17 +317,12 @@ def package_target(build_target: str, args: argparse.Namespace, releases_dir: Pa
         paddle_url = raw_paddle_urls.format(version=paddle_version)
     paddle_archive_path = download_file(paddle_url, temp_cli_dist)
 
-    raw_chrome_lens_url = CHROME_LENS_URLS[os_name]
-    chrome_lens_archive_path = download_file(raw_chrome_lens_url.format(version=chrome_lens_version), temp_cli_dist)
-
     # Extract all archives
     extract_archive(support_archive_path, temp_cli_dist)
     extract_archive(paddle_archive_path, temp_cli_dist)
-    extract_archive(chrome_lens_archive_path, temp_cli_dist)
 
     print("Cleaning up downloaded archives...")
     os.remove(support_archive_path)
-    os.remove(chrome_lens_archive_path)
     if isinstance(paddle_url, list):
         for url in paddle_url:
             filename = url.split('/')[-1]
@@ -437,7 +415,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--cli-only",
-        default='false',
+        default='true',
         help="(Optional) Set to 'true' to skip building the GUI and only build the CLI."
     )
     parser.add_argument(
@@ -473,16 +451,14 @@ def main() -> None:
     args = parser.parse_args()
 
     is_cli_only = args.cli_only.lower() == 'true'
+    if not is_cli_only:
+        print("GUI build is no longer supported in this CLI-only repository. Re-run with --cli-only true.")
+        sys.exit(1)
 
     # Prerequisite Checks
-    if not is_cli_only:
-        check_tkinter()
-        check_dbus()
     check_7zip()
 
     paddle_version = get_latest_paddle_version()
-    chrome_lens_version = get_latest_chrome_lens_version()
-
     releases_dir = Path("Releases")
     if releases_dir.exists():
         print_header("Cleaning previous build artifacts")
@@ -534,7 +510,7 @@ def main() -> None:
         targets_to_build = [args.target]
 
     for i, build_target in enumerate(targets_to_build):
-        package_target(build_target, args, releases_dir, gui_dist_folder, cli_dist_folder, paddle_version, chrome_lens_version)
+        package_target(build_target, args, releases_dir, gui_dist_folder, cli_dist_folder, paddle_version)
         if i < len(targets_to_build) - 1:
             if "gpu" in build_target:
                 completed_target_name = build_target.replace("gpu-", "GPU-").replace("cuda", "CUDA-")

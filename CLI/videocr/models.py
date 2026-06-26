@@ -4,7 +4,6 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Any
 
-import wordninja_enhanced as wordninja  # type: ignore
 from opencc import OpenCC
 from thefuzz import fuzz  # type: ignore
 
@@ -28,7 +27,7 @@ class PredictedFrames:
     text: str
     _converter = OpenCC('t2s')
 
-    def __init__(self, ocr_engine: str, index: int, pred_data: list[list[Any]], conf_threshold: float,
+    def __init__(self, index: int, pred_data: list[list[Any]], conf_threshold: float,
                  zone_index: int, lang: str, normalize_to_simplified_chinese: bool) -> None:
         self.start_index = index
         self.end_index = index
@@ -76,10 +75,7 @@ class PredictedFrames:
         else:
             self.confidence = 0
 
-        if ocr_engine == "google_lens":
-            self.text = '\n'.join(''.join(word.text for word in line) for line in self.lines)
-        else:
-            self.text = '\n'.join(' '.join(word.text for word in line) for line in self.lines)
+        self.text = '\n'.join(' '.join(word.text for word in line) for line in self.lines)
 
         if normalize_to_simplified_chinese and lang in ("ch", "zh-CN") and self.text:
             self.text = self._converter.convert(self.text)
@@ -144,6 +140,8 @@ class PredictedSubtitle:
             if self._language_model is not None and self.lang in ("en", "fr", "german", "it", "es", "pt"):
                 final_text = self._language_model.rejoin(final_text)
             elif self.lang == "ch":
+                import wordninja_enhanced as wordninja  # type: ignore
+
                 segments = utils.extract_non_chinese_segments(final_text)
                 rebuilt_text = ''
 
